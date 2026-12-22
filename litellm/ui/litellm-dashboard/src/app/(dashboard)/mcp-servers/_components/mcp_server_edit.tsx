@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Info, TriangleAlert } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
+import { ApiError } from "@/lib/http/client";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Button } from "@/components/ui/button";
@@ -34,6 +35,7 @@ import {
 } from "@/components/mcp_tools/types";
 import {
   updateMCPServer,
+  fetchMCPServer,
   listMCPTools,
   storeMCPOAuthUserCredential,
   testMCPToolsListRequest,
@@ -55,6 +57,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
+import { changedKeys, changesToSend, withStoredFlags, type SavedEdit, type Unanswered } from "./editServerChanges";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -74,6 +77,7 @@ import {
   allFieldsValue,
   mountedPaths,
   resetFields,
+  savedMountedValues,
   setFieldsValue,
   singleBranchChange,
   useMountedValues,
@@ -103,8 +107,43 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
-const MCPServerEdit: React.FC<MCPServerEditProps> = ({
-  mcpServer,
+// The proxy returns scopes and resource, but redacts the OAuth client and secret.
+const identity = (row: MCPServer) => {
+  const { scopes, upstream_resource } = row.credentials ?? {};
+  // Authorize fills in an empty sign-in type as interactive, so the two are one sign-in.
+  const form = mapMcpEditDefaults({ ...row, oauth2_flow: row.oauth2_flow ?? MCP_OAUTH2_FLOW_INTERACTIVE });
+  const id = getOAuthAuthorizationIdentity({ ...form, credentials: { scopes, upstream_resource } });
+  return JSON.stringify([id, Boolean(row.delegate_auth_to_upstream)]);
+};
+
+// The stored row, read as the list the form opened from: no resource, a discovered issuer may be unstored, and
+// Authorize can fill in an endpoint the form opened without.
+const asListed = (stored: MCPServer, opened: MCPServer): MCPServer => ({
+  ...stored,
+  issuer: opened.issuer && (stored.issuer ?? opened.issuer),
+  authorization_url: opened.authorization_url && stored.authorization_url,
+  token_url: opened.token_url && stored.token_url,
+  registration_url: opened.registration_url && stored.registration_url,
+  credentials: { scopes: stored.credentials?.scopes },
+});
+
+const hasServerConfig = (server: MCPServer) => Boolean(server.transport === "stdio" || server.url || server.spec_path);
+
+// A draft left for the OAuth redirect is a set of edits to the row it was opened from, not to today's row.
+const openedFrom = (latest: MCPServer): { server: MCPServer; outdated: boolean } => {
+  try {
+    const draft = JSON.parse(getSecureItem(EDIT_OAUTH_UI_STATE_KEY) || "null");
+    if (draft?.serverId === latest.server_id && hasServerConfig(latest)) {
+      return { server: draft.opened ?? latest, outdated: !draft.opened };
+    }
+  } catch {
+    // The restore effect reports and discards a draft it cannot read.
+  }
+  return { server: latest, outdated: false };
+};
+
+const ServerEditForm: React.FC<MCPServerEditProps> = ({
+  mcpServer: latest,
   accessToken,
   userID,
   onCancel,
@@ -114,6 +153,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  // A refetch behind an open form must not turn someone else's change into one of ours.
+  const [{ server: mcpServer, outdated }] = useState(() => openedFrom(latest));
+  const [retry, setRetry] = useState<SavedEdit>();
   const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
@@ -183,6 +225,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         EDIT_OAUTH_UI_STATE_KEY,
         JSON.stringify({
           serverId: mcpServer.server_id,
+          opened: mcpServer,
           formValues: values,
           costConfig,
           allowedTools,
@@ -347,7 +390,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
     try {
       const parsed = JSON.parse(storedState);
-      if (!parsed || parsed.serverId !== mcpServer.server_id) {
+      if (!parsed || parsed.serverId !== mcpServer.server_id || !hasServerConfig(mcpServer)) {
         return;
       }
       // The saved server may still be loading on the first render after the redirect.
@@ -693,8 +736,23 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     onCancel();
   };
 
+  const unanswered = React.useRef<Unanswered>({ keys: [], info: [] });
+  const pendingSave = React.useRef(false);
+  const [saving, setSaving] = useState(false);
   const submitForm = async () => {
-    if (isOAuthPending || logoPending) return;
+    if (isOAuthPending || logoPending || pendingSave.current) return;
+    if (outdated) return toast.error(t("mcpServers.serverEdit.toasts.outdatedDraft"));
+    pendingSave.current = true;
+    setSaving(true);
+    try {
+      await validateAndSave();
+    } finally {
+      pendingSave.current = false;
+      setSaving(false);
+    }
+  };
+
+  const validateAndSave = async () => {
     const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
@@ -709,6 +767,18 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const handleSave = async (values: EditServerFormValues) => {
     if (!accessToken) return;
+    const savedUiState = {
+      mcpServer,
+      logoUrl: mcpServer.mcp_info?.logo_url || undefined,
+      costConfig: mcpServer.mcp_info?.mcp_server_cost_info ?? {},
+      allowedTools: mcpServer.allowed_tools ?? [],
+      hasExistingToolAllowlist,
+      hasToolAllowlistInteraction: false,
+      toolNameToDisplayName: normalizeToolOverrideMap(mcpServer.tool_name_to_display_name),
+      toolNameToDescription: normalizeToolOverrideMap(mcpServer.tool_name_to_description),
+      removeStoredApp: false,
+      unchecked: true,
+    };
     const isSameSession = captureProxySession();
     const duplicate = findDuplicateMcpServer(
       existingServers,
@@ -721,13 +791,22 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
       return;
     }
+    const updateFailed = (error: unknown) => {
+      const reason = mcpSubmitErrorReason(error);
+      toast.fromError(
+        reason
+          ? t("mcpServers.serverEdit.toasts.updateFailedWithReason", { reason })
+          : t("mcpServers.serverEdit.toasts.updateFailed"),
+      );
+    };
     try {
       const uiState = {
         dcrClient: dcrClientRef.current,
         mcpServer,
         logoUrl,
         costConfig,
-        allowedTools,
+        // Loading the tool list drops tools the server no longer serves. That alone is not an edit.
+        allowedTools: hasToolAllowlistInteraction ? allowedTools : savedUiState.allowedTools,
         hasExistingToolAllowlist,
         hasToolAllowlistInteraction,
         toolNameToDisplayName,
@@ -739,22 +818,64 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toast.fromError(editPayloadErrorMessage(built, t));
         return;
       }
-      const payload = built.payload;
-
-      const updated = await updateMCPServer(accessToken, payload);
+      const saved = buildEditServerPayload(savedMountedValues(registry, initialValues), savedUiState);
+      if (saved.kind !== "ok") return toast.fromError(editPayloadErrorMessage(saved, t));
+      // The saved environment is never shown, so typing one is an edit even when it is empty.
+      const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
+      const stored = withStoredFlags(saved.payload, mcpServer);
+      const before = retypesEnv ? { ...stored, env: undefined } : stored;
+      // A token is bound to the settings it was minted for, so storing one starts from the stored row.
+      const token = oauthTokenResponse?.access_token;
+      const row = retry || token ? await fetchMCPServer(accessToken, mcpServer.server_id) : undefined;
+      const current = retry && row ? row : latest;
+      if (!isSameSession()) return toast.error(t("controlPlane.dataplaneChanged"));
+      const opened = retry?.server ?? mcpServer;
+      const baseline = retry?.form ?? before;
+      const resend = unanswered.current;
+      const payload = changesToSend(built.payload, baseline, { opened, latest: current, resend });
+      const conflict = t("mcpServers.serverEdit.toasts.conflict");
+      const compared = row && (retry ? row : asListed(row, opened));
+      const moved = Boolean(token && compared) && identity(compared!) !== identity(opened);
+      if (payload === "conflict" || moved) return toast.error(conflict);
+      let updated = current;
+      try {
+        if (payload !== null) updated = await updateMCPServer(accessToken, payload);
+      } catch (error: unknown) {
+        const rejected = error instanceof ApiError && error.status < 500 && error.status !== 408;
+        if (!rejected && payload !== null) {
+          const info = changedKeys({ ...built.payload.mcp_info }, { ...baseline.mcp_info });
+          const keys = Object.keys(payload).filter((key) => key !== "mcp_info");
+          unanswered.current = { keys: [...resend.keys, ...keys], info: [...resend.info, ...info] };
+        }
+        return updateFailed(error);
+      }
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
       // client-forwarded modes (true_passthrough / oauth_delegate) keep it in sessionStorage and
       // never in the server row. M2M/static auth resolve server-side and need neither.
       if (oauthTokenResponse?.access_token) {
-        if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
+        if (!isSameSession()) return toast.error(t("controlPlane.dataplaneChanged"));
+        const tokenFailed = (message: string) => {
+          if (payload !== null) setRetry({ form: built.payload, server: updated });
+          toast.fromError(
+            message
+              ? t("mcpServers.serverEdit.toasts.persistTokenFailedWithReason", { reason: message })
+              : t("mcpServers.serverEdit.toasts.persistTokenFailed"),
+          );
+        };
         const oauthMode = getMcpOAuthMode({
           auth_type: values.auth_type,
           oauth2_flow: isM2MFlow ? MCP_OAUTH2_FLOW_M2M : null,
           delegate_auth_to_upstream: Boolean(values.delegate_auth_to_upstream ?? mcpServer.delegate_auth_to_upstream),
         });
         try {
+          // Someone else may have saved since our write returned.
+          if (
+            payload !== null &&
+            identity(await fetchMCPServer(accessToken, mcpServer.server_id)) !== identity(updated)
+          )
+            return tokenFailed(conflict);
           if (oauthMode === "authorization_code") {
             const scope = oauthTokenResponse.scope;
             const oauthCredentialPayload = {
@@ -773,31 +894,21 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
             setToken(mcpServer.server_id, browserHeldToken, userID);
           }
         } catch (error: unknown) {
-          const message = error instanceof Error ? error.message : "";
-          toast.fromError(
-            message
-              ? t("mcpServers.serverEdit.toasts.persistTokenFailedWithReason", { reason: message })
-              : t("mcpServers.serverEdit.toasts.persistTokenFailed"),
-          );
-          return;
+          return tokenFailed(error instanceof Error ? error.message : "");
         }
       }
 
-      toast.success(t("mcpServers.serverEdit.toasts.updated"));
+      if (payload === null && !oauthTokenResponse) toast.info(t("mcpServers.serverEdit.toasts.noChanges"));
+      else toast.success(t("mcpServers.serverEdit.toasts.updated"));
       setAppMayNotMatchUpstream(false);
       onSuccess(updated);
-    } catch (error: any) {
-      const reason = mcpSubmitErrorReason(error);
-      toast.fromError(
-        reason
-          ? t("mcpServers.serverEdit.toasts.updateFailedWithReason", { reason })
-          : t("mcpServers.serverEdit.toasts.updateFailed"),
-      );
+    } catch (error: unknown) {
+      updateFailed(error);
     }
   };
 
   return (
-    <Tabs defaultValue="server">
+    <Tabs defaultValue="server" inert={saving} aria-busy={saving}>
       <TabsList variant="line" className="grid h-auto w-full grid-cols-2 rounded-none border-b p-0">
         <TabsTrigger value="server" className="rounded-none py-2">
           {t("mcpServers.serverEdit.tabs.server")}
@@ -1327,7 +1438,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                   <Button variant="outline" onClick={handleCancel}>
                     {t("mcpServers.serverEdit.actions.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isOAuthPending || logoPending}>
+                  <Button type="submit" disabled={saving || isOAuthPending || logoPending}>
                     {t("mcpServers.serverEdit.actions.save")}
                   </Button>
                 </div>
@@ -1344,7 +1455,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
               <Button variant="outline" onClick={handleCancel}>
                 {t("mcpServers.serverEdit.actions.cancel")}
               </Button>
-              <Button onClick={() => void submitForm()} disabled={isOAuthPending || logoPending}>
+              <Button onClick={() => void submitForm()} disabled={saving || isOAuthPending || logoPending}>
                 {t("mcpServers.serverEdit.actions.save")}
               </Button>
             </div>
@@ -1354,5 +1465,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     </Tabs>
   );
 };
+
+const MCPServerEdit: React.FC<MCPServerEditProps> = (props) => (
+  <ServerEditForm key={JSON.stringify([props.mcpServer.server_id, hasServerConfig(props.mcpServer)])} {...props} />
+);
 
 export default MCPServerEdit;

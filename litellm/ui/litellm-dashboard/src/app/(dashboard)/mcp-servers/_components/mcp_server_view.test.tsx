@@ -14,11 +14,13 @@ vi.mock(".", () => ({
   MCPToolsViewer: () => <div>tools viewer</div>,
 }));
 
+const saveResponse = vi.hoisted(() => ({ fields: {} as Record<string, unknown> }));
+
 vi.mock("./mcp_server_edit", () => ({
   default: ({ mcpServer, onSuccess }: { mcpServer: MCPServer; onSuccess: (server: MCPServer) => void }) => (
     <div>
       edit form
-      <button type="button" onClick={() => onSuccess({ ...mcpServer, alias: "renamed" })}>
+      <button type="button" onClick={() => onSuccess({ ...mcpServer, alias: "renamed", ...saveResponse.fields })}>
         save edit
       </button>
     </div>
@@ -174,6 +176,71 @@ describe("MCPServerView", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Edit Settings" }));
 
     expect(await screen.findByText("edit form")).toBeInTheDocument();
+  });
+
+  it("shows the saved alias when a health refresh replaces a legacy row during the save", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const key = mcpServersKeys.list();
+    const refreshed = { ...baseServer, status: "healthy", last_health_check: "2026-01-02T00:00:00Z" };
+    renderView(baseServer, { existingServers: [baseServer], isEditing: true }, queryClient);
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const save = await screen.findByRole("button", { name: "save edit" });
+    queryClient.setQueryData(key, [refreshed]);
+    await userEvent.click(save);
+    expect(queryClient.getQueryData(key)).toMatchObject([{ ...refreshed, alias: "renamed" }]);
+  });
+
+  it.each(["2026-01-02T00:00:00Z", undefined])(
+    "keeps a concurrent list result when the older save returns with timestamp %s",
+    async (updated_at) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+      const key = mcpServersKeys.list();
+      const server = { ...baseServer, updated_at };
+      const latest = { ...baseServer, alias: "someone_else", updated_at: "2026-01-03T00:00:00Z" };
+      queryClient.setQueryData(key, [latest]);
+      renderView(server, { existingServers: [server], isEditing: true }, queryClient);
+
+      await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      await userEvent.click(await screen.findByRole("button", { name: "save edit" }));
+
+      expect(queryClient.getQueryData(key)).toEqual([latest]);
+    },
+  );
+
+  it("caches a save response the way the next list refresh will word it", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const key = mcpServersKeys.list();
+    const listed = {
+      ...baseServer,
+      issuer: "https://discovered.example.com",
+      credentials: { scopes: ["a"] },
+      static_headers: null,
+      env_vars: null,
+      tool_name_to_display_name: null,
+      tool_name_to_description: null,
+      subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+      token_exchange_profile: "rfc8693",
+      mcp_info: { server_name: "demo server", is_public: false },
+    } as unknown as MCPServer;
+    saveResponse.fields = {
+      issuer: null,
+      credentials: { scopes: ["a"], upstream_resource: "https://example.com/mcp" },
+      static_headers: {},
+      env_vars: [],
+      tool_name_to_display_name: {},
+      tool_name_to_description: {},
+      subject_token_type: null,
+      token_exchange_profile: null,
+      mcp_info: { is_public: false },
+    };
+    queryClient.setQueryData(key, [listed]);
+    renderView(listed, { existingServers: [listed], isEditing: true }, queryClient);
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await userEvent.click(await screen.findByRole("button", { name: "save edit" }));
+
+    expect(queryClient.getQueryData(key)).toEqual([{ ...listed, alias: "renamed", has_user_credential: null }]);
+    saveResponse.fields = {};
   });
 
   it("drops the cached server list and tool catalog once the edit form saves", async () => {

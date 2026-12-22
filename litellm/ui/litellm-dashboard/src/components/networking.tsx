@@ -117,6 +117,7 @@ import type {
   MCPGatewaySessionSelector,
   MCPGatewaySessionsResponse,
   MCPGatewaySessionsTerminateResponse,
+  MCPServer,
   MCPServerUserCredentialListItem,
   MCPServerUserCredentialType,
   MCPUserEnvVarsStatus,
@@ -4653,6 +4654,9 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
     throw error;
   }
 };
+
+export const fetchMCPServer = (accessToken: string, serverId: string) =>
+  apiClient.get<MCPServer>(`/v1/mcp/server/${encodeURIComponent(serverId)}`, { accessToken });
 
 export const updateMCPServer = async (accessToken: string, formValues: Record<string, any>) => {
   try {

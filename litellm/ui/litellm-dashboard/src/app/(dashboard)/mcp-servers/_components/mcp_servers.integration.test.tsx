@@ -14,6 +14,9 @@ import { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 
 vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
+  updateMCPServer: vi.fn(),
+  fetchMCPServer: vi.fn(),
+  storeMCPOAuthUserCredential: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
@@ -42,6 +45,17 @@ vi.mock("@/components/networking", () => ({
   getUiConfig: vi.fn().mockResolvedValue({}),
   getMCPSemanticFilterSettings: vi.fn().mockResolvedValue({}),
 }));
+
+const signIn = vi.hoisted(() => ({ tokenResponse: null as { access_token: string } | null }));
+vi.mock("@/hooks/useMcpOAuthFlow", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useMcpOAuthFlow")>();
+  return {
+    useMcpOAuthFlow: (options: Parameters<typeof actual.useMcpOAuthFlow>[0]) => {
+      const flow = actual.useMcpOAuthFlow(options);
+      return signIn.tokenResponse ? { ...flow, tokenResponse: signIn.tokenResponse } : flow;
+    },
+  };
+});
 
 const stubUiConfig = (config: object) =>
   vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify(config), { status: 200 }));
@@ -273,6 +287,79 @@ describe("MCPServers URL state", () => {
 
     expect(await screen.findByTestId("mcp-servers-grid")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Back to All Servers/ })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { source: "legacy", timestamp: null, annotation: null, connected: true },
+    { source: "dated", timestamp: URL_BASE_SERVER.updated_at, annotation: undefined, connected: true },
+    { source: "revoked", timestamp: URL_BASE_SERVER.updated_at, annotation: false, connected: false },
+  ])("reopens a saved $source server while the list is refreshing", async ({ timestamp, annotation, connected }) => {
+    const server = {
+      ...urlServers[0],
+      alias: "alpha_alias",
+      available_on_public_internet: true,
+      allowed_tools: [],
+      is_byok: true,
+      has_user_credential: true,
+      updated_at: timestamp,
+    };
+    const refresh = Promise.withResolvers<MCPServer[]>();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValueOnce([server]).mockReturnValue(refresh.promise);
+    const updated = { ...server, rpm: 7, updated_at: "2026-01-02T00:00:00Z", has_user_credential: annotation };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(updated);
+    const openSettings = async () => {
+      await userEvent.click(cardFor("Alpha"));
+      await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+      return screen.findByRole("spinbutton", { name: "RPM limit (all callers)" });
+    };
+    renderPage("");
+    await screen.findByTestId("mcp-servers-grid");
+    fireEvent.change(await openSettings(), { target: { value: "7" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    const grid = await screen.findByTestId("mcp-servers-grid");
+    expect(within(grid).getByRole("button", { name: connected ? "Update" : "Connect" })).toBeVisible();
+    const limit = await openSettings();
+    expect(networking.updateMCPServer).toHaveBeenCalledWith(urlProps.accessToken, { server_id: "alpha", rpm: 7 });
+    expect(limit).toHaveValue(7);
+    refresh.resolve([{ ...updated, has_user_credential: connected }]);
+  });
+
+  it("stores a new token on a server reopened before the list refreshes", async () => {
+    const listed = {
+      ...urlServers[0],
+      alias: "alpha_alias",
+      auth_type: "oauth2",
+      oauth2_flow: "authorization_code",
+      authorization_url: "https://idp.example.com/authorize",
+      token_url: "https://idp.example.com/token",
+      available_on_public_internet: true,
+      allowed_tools: [],
+      credentials: { scopes: ["a"] },
+    };
+    // Only the save and the single-server read carry the resource indicator, never the list.
+    const stored = { ...listed, credentials: { scopes: ["a"], upstream_resource: "https://example.com/mcp" } };
+    const updated = { ...stored, rpm: 7, updated_at: "2026-01-02T00:00:00Z" };
+    const refresh = Promise.withResolvers<MCPServer[]>();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValueOnce([listed]).mockReturnValue(refresh.promise);
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(updated);
+    vi.mocked(networking.fetchMCPServer).mockResolvedValue(updated);
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockResolvedValue({});
+    const save = async () => {
+      await userEvent.click(cardFor("Alpha"));
+      await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+      fireEvent.change(await screen.findByRole("spinbutton", { name: "RPM limit (all callers)" }), {
+        target: { value: "7" },
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+      await screen.findByTestId("mcp-servers-grid");
+    };
+    renderPage("");
+    await screen.findByTestId("mcp-servers-grid");
+    await save();
+    signIn.tokenResponse = { access_token: "new-token" };
+    await save();
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(1);
+    signIn.tokenResponse = null;
   });
 
   it("leaves a bare URL untouched until the user opens a server", async () => {
