@@ -76,15 +76,6 @@ def set_request_root_span(span: Span) -> None:
         _request_root_span.set(span)
 
 
-@contextmanager
-def without_request_root_span() -> Generator[None]:
-    token: Final = _request_root_span.set(None)
-    try:
-        yield
-    finally:
-        _request_root_span.reset(token)
-
-
 def request_root_span() -> "Span | None":
     """The anchored request root span, or ``None`` outside a proxy request."""
     span: Final = _request_root_span.get()

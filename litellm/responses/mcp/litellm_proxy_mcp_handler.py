@@ -1288,7 +1288,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         if isinstance(result, InputRequiredResult):
                             suppress_completed_success_logging(litellm_logging_obj)
                         else:
-                            with nested_tool_call_failure():
+                            with nested_tool_call_failure(spares_request_span=True):
                                 await log_mcp_tool_result(
                                     litellm_logging_obj,
                                     _result_to_log(result, litellm_logging_obj, request_logging_obj),

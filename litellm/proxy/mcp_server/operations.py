@@ -53,7 +53,6 @@ from mcp.types import Tool as MCPTool
 from pydantic import AnyUrl, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 
-from litellm._internal_context import reporting_nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
@@ -62,7 +61,6 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
-from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -3152,22 +3150,6 @@ async def _apply_mcp_result_callbacks(
     )
 
 
-@contextmanager
-def _away_from_the_request_span(user_api_key_auth: UserAPIKeyAuth) -> Generator[UserAPIKeyAuth]:
-    """A tool can fail inside a request that goes on, so its failure hooks must not mark or end that request's span."""
-    if not reporting_nested_tool_call_failure():
-        yield user_api_key_auth
-        return
-    detached: Final = user_api_key_auth.model_copy(update={"parent_otel_span": None})
-    if not is_otel_v2_enabled():
-        yield detached
-        return
-    from litellm.integrations.otel.plumbing.context import without_request_root_span
-
-    with without_request_root_span():
-        yield detached
-
-
 async def log_mcp_tool_result(
     logging_obj: LiteLLMLoggingObj,
     result: CallToolResult,
@@ -3197,13 +3179,12 @@ async def log_mcp_tool_result(
         sanitized_request_data: Final = {
             key: value for key, value in (request_data or {}).items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
         }
-        with _away_from_the_request_span(user_api_key_auth) as hook_auth:
-            await proxy_logging_obj.post_call_failure_hook(
-                request_data=sanitized_request_data,
-                original_exception=tool_error,
-                user_api_key_dict=hook_auth,
-                route="/mcp/call_tool",
-            )
+        await proxy_logging_obj.post_call_failure_hook(
+            request_data=sanitized_request_data,
+            original_exception=tool_error,
+            user_api_key_dict=user_api_key_auth,
+            route="/mcp/call_tool",
+        )
     return result
 
 
