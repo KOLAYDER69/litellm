@@ -339,6 +339,26 @@ async fn a_provider_not_ported_is_declined(mut call: DecisionsRequest, #[case] m
 
 #[rstest]
 #[tokio::test]
+async fn the_reply_names_the_base_the_call_was_sent_to(mut call: DecisionsRequest) {
+    let server = upstream(systemone_answers(
+        json!({"urgent": {"type": "noul", "noul": 0.9}}),
+    ))
+    .await;
+    call.api_base = None;
+
+    let reply = route(RecordingSecrets::new([(
+        "HOSTED_VLLM_API_BASE",
+        server.uri().as_str(),
+    )]))
+    .execute(call, &(), None)
+    .await
+    .unwrap();
+
+    assert_eq!(reply.api_base, server.uri());
+}
+
+#[rstest]
+#[tokio::test]
 async fn the_key_comes_from_the_environment_and_is_required(mut call: DecisionsRequest) {
     call.model = "eu_jev/judge-1".to_owned();
     call.api_key = None;

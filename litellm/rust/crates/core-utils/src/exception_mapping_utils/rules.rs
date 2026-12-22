@@ -49,7 +49,7 @@ pub(super) fn is_rate_limit(error_str: &str, status: Option<u16>) -> bool {
 }
 
 /// `ExceptionCheckers.is_error_str_context_window_exceeded`.
-pub(super) fn is_context_window_exceeded(error_str: &str) -> bool {
+pub fn is_context_window_exceeded(error_str: &str) -> bool {
     let lower = error_str.to_lowercase();
     if lower.contains("string_above_max_length") {
         return false;

@@ -54,6 +54,7 @@ mod vertex_ai;
 
 pub use original::{ExceptionFamily, OriginalException, TimeoutPhase};
 pub use public::{MappedFailure, PublicError, UpstreamResponse};
+pub use rules::is_context_window_exceeded;
 pub use status::classify as classify_status;
 
 use rules::{Rule, contains_any, first_match};

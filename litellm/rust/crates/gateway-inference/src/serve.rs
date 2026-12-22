@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CallType, Ended, Error, Gateway, RequestId,
+    decisions_error::DecisionsFailure,
     error::ErrorFormat,
     headers::Routing,
     hooks::{self, HeldStream, ServedBy},
@@ -78,6 +79,19 @@ pub(crate) trait Endpoint: RouteAttempt {
     /// Those counts as Python's litellm `Usage`, `None` for a route that counts no tokens.
     fn usage(counts: Counts) -> Option<ChatCompletionsUsage>;
 
+    /// What the provider's usage of a complete output reports beside its tokens, which the call's
+    /// spend log row lists.
+    fn usage_extra(output: &Self::Output) -> Map<String, Value> {
+        let _ = output;
+        Map::new()
+    }
+
+    /// The base a complete output is told to have come from when its deployment names none.
+    fn api_base(output: &Self::Output) -> Option<String> {
+        let _ = output;
+        None
+    }
+
     /// The provider's id for a complete output's response.
     fn response_id(output: &Self::Output) -> Option<String>;
 
@@ -131,12 +145,13 @@ where
         let routing = Routing::from_routed(&routed);
         let reported = ReportedModel::of(&model, &routed);
         let (mut output, recorded) = routed.output.response;
-        let deployment = routing::served_deployment(
+        let mut deployment = routing::served_deployment(
             gateway,
             &recorded.deployment,
             streamed,
             E::configured_timeout(gateway, &recorded.deployment.id),
         );
+        deployment.api_base = deployment.api_base.or_else(|| E::api_base(&output));
         let served = ServedBy {
             deployment: recorded.deployment.clone(),
             model_group: routed.model_group,
@@ -175,9 +190,15 @@ fn record_call_failure<H: Host, E: Endpoint>(
 ) -> CallFailure {
     let routing = ended.routing.take();
     let raised_on = ended.raised_on.as_deref();
-    let error = error_response::<H, E>(gateway, raised_on, &ended.error);
+    let mut error = error_response::<H, E>(gateway, raised_on, &ended.error);
     let provider = failed_provider(gateway, raised_on);
     let failure = CallFailure::from_error(&ended.error, provider.as_deref(), error.timeout);
+    if E::ERRORS == ErrorFormat::Decisions
+        && let Some(answer) = DecisionsFailure::of(&ended.error, provider.as_deref(), &failure)
+    {
+        error.status = answer.status.as_u16();
+        ended.decisions = Some(Box::new(answer));
+    }
     record::write(|entries| entries.respond_with_error(routing, error));
     failure
 }
@@ -224,22 +245,24 @@ fn error_response<H: Host, E: Endpoint>(
     error: &Error,
 ) -> ErrorResponse {
     let streamed = record::read(|entries| entries.stream_timeout).unwrap_or(false);
-    let timeout = raised_on
+    let deployment = raised_on
         .filter(|_| error.raised_by_provider())
         .and_then(|deployment_id| gateway.router.registry().deployment(deployment_id))
-        .and_then(|deployment| {
+        .map(|deployment| {
             routing::served_deployment(
                 gateway,
                 &deployment,
                 streamed,
                 E::configured_timeout(gateway, &deployment.id),
             )
-            .timeout
         });
     ErrorResponse {
         status: error.status().as_u16(),
         in_handler: error.in_handler(),
-        timeout,
+        timeout: deployment
+            .as_ref()
+            .and_then(|deployment| deployment.timeout),
+        model: deployment.map(|deployment| deployment.model),
         provider_headers: error.provider_headers(),
     }
 }
